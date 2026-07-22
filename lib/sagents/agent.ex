@@ -480,23 +480,24 @@ defmodule Sagents.Agent do
     base_tools = get_field(changeset, :tools) || []
     initialized_middleware = get_field(changeset, :middleware) || []
 
-    tagged_tools =
+    agent_tagged =
       base_tools
       |> Enum.with_index()
-      |> (Enum.map(fn {tool, index} ->
-            {%{source_kind: :agent_tools, index: index}, tool}
-          end) ++
-            Enum.flat_map(initialized_middleware, fn %Sagents.MiddlewareEntry{} = entry ->
-              entry
-              |> Middleware.get_tools()
-              |> Enum.with_index()
-              |> Enum.map(fn {tool, index} ->
-                {%{source_kind: :middleware, module: entry.module, id: entry.id, index: index},
-                 tool}
-              end)
-            end))
+      |> Enum.map(fn {tool, index} ->
+        {%{source_kind: :agent_tools, index: index}, tool}
+      end)
 
-    case reject_duplicate_tool_names(tagged_tools) do
+    middleware_tagged =
+      Enum.flat_map(initialized_middleware, fn %Sagents.MiddlewareEntry{} = entry ->
+        entry
+        |> Middleware.get_tools()
+        |> Enum.with_index()
+        |> Enum.map(fn {tool, index} ->
+          {%{source_kind: :middleware, module: entry.module, id: entry.id, index: index}, tool}
+        end)
+      end)
+
+    case reject_duplicate_tool_names(agent_tagged ++ middleware_tagged) do
       {:ok, tools} ->
         put_change(changeset, :tools, tools)
 
