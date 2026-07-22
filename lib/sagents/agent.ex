@@ -568,10 +568,11 @@ defmodule Sagents.Agent do
   end
 
   # `tagged_tools` is a list of `{source_provenance, tool}` pairs.
-  # Same provenance registered twice (e.g. TodoList appearing twice in a
-  # composed middleware stack) collapses to one copy. Distinct provenances
-  # that claim the same name are rejected with both sources — never silent
-  # first-wins across agent tools vs middleware (or across middleware modules).
+  # Re-registering the same middleware module+id (common when composing parent
+  # stacks into subagents) collapses to one copy. Distinct sources that claim
+  # the same name — agent tools vs middleware, two middleware modules, or two
+  # entries inside a tools_for_state result — are rejected with both provenances.
+  # Never silent first-wins across distinct sources.
   defp reject_duplicate_tool_names(tagged_tools) do
     tagged_tools
     |> Enum.reduce_while({[], %{}}, fn {source, tool}, {acc, seen} ->
@@ -581,17 +582,18 @@ defmodule Sagents.Agent do
         nil ->
           {:cont, {[tool | acc], Map.put(seen, name, source)}}
 
-        ^source ->
-          {:cont, {acc, seen}}
-
         earlier_source ->
-          {:halt,
-           {:error,
-            %{
-              type: :duplicate_tool_name,
-              name: name,
-              sources: [earlier_source, source]
-            }}}
+          if same_middleware_registration?(earlier_source, source) do
+            {:cont, {acc, seen}}
+          else
+            {:halt,
+             {:error,
+              %{
+                type: :duplicate_tool_name,
+                name: name,
+                sources: [earlier_source, source]
+              }}}
+          end
       end
     end)
     |> case do
@@ -599,6 +601,14 @@ defmodule Sagents.Agent do
       {tools, _seen} -> {:ok, Enum.reverse(tools)}
     end
   end
+
+  defp same_middleware_registration?(
+         %{source_kind: :middleware, module: module, id: id},
+         %{source_kind: :middleware, module: module, id: id}
+       ),
+       do: true
+
+  defp same_middleware_registration?(_left, _right), do: false
 
   @doc """
   Execute the agent with the given state.
