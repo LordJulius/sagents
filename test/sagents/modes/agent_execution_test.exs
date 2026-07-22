@@ -385,4 +385,69 @@ defmodule Sagents.Modes.AgentExecutionTest do
       assert {:ok, %LLMChain{}} = result
     end
   end
+
+  # ── Test: yield_on_tool_success (optional yield) ─────────────────
+
+  describe "yield_on_tool_success" do
+    test "yields {:ok, chain, tool_result} when a target succeeds" do
+      tools = [submit_tool(), finalize_tool()]
+      chain = build_chain(tools, [Message.new_user!("Discover then answer")])
+
+      ChatAnthropic
+      |> expect(:call, fn _model, _messages, _tools ->
+        {:ok, [assistant_with_tool_call("submit_report", %{"title" => "Found"})]}
+      end)
+
+      result =
+        AgentExecution.run(chain, yield_on_tool_success: ["submit_report", "finalize"])
+
+      assert {:ok, %LLMChain{}, %ToolResult{name: "submit_report", is_error: false}} = result
+    end
+
+    test "allows normal completion when no target is called" do
+      tools = [submit_tool(), other_tool()]
+      chain = build_chain(tools, [Message.new_user!("Just answer")])
+
+      ChatAnthropic
+      |> expect(:call, fn _model, _messages, _tools ->
+        {:ok, [plain_assistant_message("Here is the answer.")]}
+      end)
+
+      result = AgentExecution.run(chain, yield_on_tool_success: ["submit_report", "finalize"])
+
+      assert {:ok, %LLMChain{}} = result
+    end
+
+    test "does not yield on error result; continues until success or normal stop" do
+      tools = [validating_submit_tool()]
+      chain = build_chain(tools, [Message.new_user!("Submit")])
+
+      ChatAnthropic
+      |> expect(:call, fn _model, _messages, _tools ->
+        {:ok, [assistant_with_tool_call("submit_report", %{"title" => "bad"}, "call_1")]}
+      end)
+      |> expect(:call, fn _model, _messages, _tools ->
+        {:ok, [assistant_with_tool_call("submit_report", %{"title" => "good"}, "call_2")]}
+      end)
+
+      result = AgentExecution.run(chain, yield_on_tool_success: "submit_report")
+
+      assert {:ok, %LLMChain{}, %ToolResult{name: "submit_report", is_error: false}} = result
+    end
+
+    test "does not change until_tool_success required-call semantics" do
+      tools = [submit_tool()]
+      chain = build_chain(tools, [Message.new_user!("Hello")])
+
+      ChatAnthropic
+      |> expect(:call, fn _model, _messages, _tools ->
+        {:ok, [plain_assistant_message("No tools.")]}
+      end)
+
+      result =
+        AgentExecution.run(chain, until_tool: "submit_report", require_tool_success: true)
+
+      assert {:error, %LLMChain{}, %LangChainError{type: "until_tool_not_called"}} = result
+    end
+  end
 end

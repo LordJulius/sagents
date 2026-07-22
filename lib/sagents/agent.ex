@@ -83,16 +83,32 @@ defmodule Sagents.Agent do
     # (50 for AgentExecution). Can also be overridden per-invocation via
     # Agent.execute/3 opts.
     field :max_runs, :integer, virtual: true
+    # Optional request-scoped tool selector. When set, must be a 2-arity function
+    # `(agent, state) -> {:ok, %{tools: ..., selection: ...}} | {:error, term()}`
+    # or a module that implements `tools_for_state/2`. When nil, the default
+    # `tools_for_state/2` returns the full `agent.tools` catalog.
+    field :tools_for_state, :any, virtual: true
   end
 
   @type t :: %Agent{}
 
   @typedoc """
+  Result of resolving tools for a model call via `tools_for_state/2`.
+  """
+  @type tools_for_state_result ::
+          {:ok,
+           %{
+             tools: [LangChain.Function.t()],
+             selection: term()
+           }}
+          | {:error, term()}
+
+  @typedoc """
   Result of `execute/3` (and `resume/4`).
 
   The `{:ok, state, tool_result}` shape is returned for `:until_tool` /
-  `:until_tool_success` completions; the third element is the matching
-  `LangChain.Message.ToolResult`.
+  `:until_tool_success` / `:yield_on_tool_success` completions; the third
+  element is the matching `LangChain.Message.ToolResult`.
   """
   @type execute_result ::
           {:ok, State.t()}
@@ -100,6 +116,23 @@ defmodule Sagents.Agent do
           | {:interrupt, State.t(), any()}
           | {:pause, State.t()}
           | {:error, any()}
+
+  @doc """
+  Resolve the tools to advertise for this model call.
+
+  Invoked once after all `before_model` middleware hooks and immediately before
+  chain construction. The returned tool list is passed to both
+  `LLMChain.add_tools/2` and `custom_context.parent_tools`.
+
+  Default behavior (when no selector is configured on the agent) returns the
+  full `agent.tools` catalog with `selection.source == :static`.
+
+  Integrators may override by setting `agent.tools_for_state` to a 2-arity
+  function or a module that implements this callback.
+  """
+  @callback tools_for_state(t(), State.t()) :: tools_for_state_result()
+
+  @optional_callbacks tools_for_state: 2
 
   @create_fields [
     :agent_id,
@@ -116,7 +149,8 @@ defmodule Sagents.Agent do
     :fallback_models,
     :before_fallback,
     :mode,
-    :max_runs
+    :max_runs,
+    :tools_for_state
   ]
   @required_fields [:agent_id, :model]
 
@@ -153,6 +187,10 @@ defmodule Sagents.Agent do
   - `:max_runs` - Maximum number of LLM calls per execution (default: 50 for AgentExecution mode).
     Agents with many tools or complex middleware may need higher values. Can also be overridden
     per-invocation via `execute/3` opts: `execute(agent, state, max_runs: 100)`.
+  - `:tools_for_state` - Optional request-scoped tool selector. A 2-arity function
+    `(agent, state) -> {:ok, %{tools: [...], selection: term()}} | {:error, term()}`
+    or a module implementing `tools_for_state/2`. When unset, every model call
+    receives the full `agent.tools` catalog (`selection.source == :static`).
 
   ## Options
 
@@ -442,13 +480,123 @@ defmodule Sagents.Agent do
     base_tools = get_field(changeset, :tools) || []
     initialized_middleware = get_field(changeset, :middleware) || []
 
-    middleware_tools =
-      initialized_middleware
-      |> Enum.flat_map(&Middleware.get_tools/1)
+    tagged_tools =
+      base_tools
+      |> Enum.with_index()
+      |> (Enum.map(fn {tool, index} ->
+            {%{source_kind: :agent_tools, index: index}, tool}
+          end) ++
+            Enum.flat_map(initialized_middleware, fn %Sagents.MiddlewareEntry{} = entry ->
+              entry
+              |> Middleware.get_tools()
+              |> Enum.with_index()
+              |> Enum.map(fn {tool, index} ->
+                {%{source_kind: :middleware, module: entry.module, id: entry.id, index: index},
+                 tool}
+              end)
+            end))
 
-    all_tools = base_tools ++ middleware_tools
+    case reject_duplicate_tool_names(tagged_tools) do
+      {:ok, tools} ->
+        put_change(changeset, :tools, tools)
 
-    put_change(changeset, :tools, all_tools)
+      {:error, %{type: :duplicate_tool_name, name: name, sources: sources} = err} ->
+        add_error(
+          changeset,
+          :tools,
+          "duplicate tool name #{inspect(name)} from #{inspect(sources)}",
+          Map.to_list(err)
+        )
+    end
+  end
+
+  @doc """
+  Resolve tools for the current model call.
+
+  Dispatches to `agent.tools_for_state` when configured (arity-2 function or
+  module). Otherwise returns the full `agent.tools` catalog with
+  `selection.source == :static`.
+
+  Duplicate tool names are rejected with a structured
+  `%{type: :duplicate_tool_name, name: ..., sources: [...]}` error.
+  """
+  @spec tools_for_state(t(), State.t()) :: tools_for_state_result()
+  def tools_for_state(%Agent{} = agent, %State{} = state) do
+    with {:ok, %{tools: tools} = payload} <- invoke_tools_for_state(agent, state),
+         {:ok, tools} <-
+           reject_duplicate_tool_names(
+             tools
+             |> Enum.with_index()
+             |> Enum.map(fn {tool, index} ->
+               {%{source_kind: :tools_for_state, index: index}, tool}
+             end)
+           ) do
+      {:ok, %{payload | tools: tools}}
+    end
+  end
+
+  defp invoke_tools_for_state(%Agent{tools_for_state: nil} = agent, _state) do
+    {:ok, %{tools: agent.tools, selection: %{source: :static}}}
+  end
+
+  defp invoke_tools_for_state(%Agent{tools_for_state: fun} = agent, state)
+       when is_function(fun, 2) do
+    normalize_tools_for_state_result(fun.(agent, state))
+  end
+
+  defp invoke_tools_for_state(%Agent{tools_for_state: module} = agent, state)
+       when is_atom(module) do
+    normalize_tools_for_state_result(module.tools_for_state(agent, state))
+  end
+
+  defp invoke_tools_for_state(%Agent{tools_for_state: other}, _state) do
+    {:error,
+     "Invalid tools_for_state: expected nil, arity-2 function, or module; got: #{inspect(other)}"}
+  end
+
+  defp normalize_tools_for_state_result({:ok, %{tools: tools} = payload}) when is_list(tools) do
+    selection = Map.get(payload, :selection, %{source: :static})
+    {:ok, %{tools: tools, selection: selection}}
+  end
+
+  defp normalize_tools_for_state_result({:error, _} = error), do: error
+
+  defp normalize_tools_for_state_result(other) do
+    {:error,
+     "tools_for_state must return {:ok, %{tools: [...], selection: term()}} or {:error, term()}, got: #{inspect(other)}"}
+  end
+
+  # `tagged_tools` is a list of `{source_provenance, tool}` pairs.
+  # Same provenance registered twice (e.g. TodoList appearing twice in a
+  # composed middleware stack) collapses to one copy. Distinct provenances
+  # that claim the same name are rejected with both sources — never silent
+  # first-wins across agent tools vs middleware (or across middleware modules).
+  defp reject_duplicate_tool_names(tagged_tools) do
+    tagged_tools
+    |> Enum.reduce_while({[], %{}}, fn {source, tool}, {acc, seen} ->
+      name = tool.name
+
+      case Map.get(seen, name) do
+        nil ->
+          {:cont, {[tool | acc], Map.put(seen, name, source)}}
+
+        ^source ->
+          {:cont, {acc, seen}}
+
+        earlier_source ->
+          {:halt,
+           {:error,
+            %{
+              type: :duplicate_tool_name,
+              name: name,
+              sources: [earlier_source, source]
+            }}}
+      end
+    end)
+    |> case do
+      {:error, _} = error -> error
+      {tools, _seen} -> {:ok, Enum.reverse(tools)}
+    end
   end
 
   @doc """
@@ -523,12 +671,23 @@ defmodule Sagents.Agent do
     from the `execute/3` return value; it is not persisted across a state
     serialize/reload.
 
+  - `:yield_on_tool_success` - Non-empty tool name (string) or list of tool names.
+    When any target returns a successful (non-error) result, the run yields
+    `{:ok, state, tool_result}` like `:until_tool_success`. Unlike
+    `:until_tool_success`, if none of the targets are called the run still
+    completes normally with `{:ok, state}`. Mutually exclusive with
+    `:until_tool` and `:until_tool_success`. Do not overload those options for
+    optional discovery — use this instead.
+
+        # Optional discovery routers: yield when called, otherwise answer normally
+        Agent.execute(agent, state, yield_on_tool_success: ["load_tools", "visual"])
+
   ## Returns
 
   - `{:ok, state}` - Normal completion
-  - `{:ok, state, tool_result}` - `:until_tool` / `:until_tool_success` completion;
-    the third element is the matching `%LangChain.Message.ToolResult{}` (see those
-    options and `Sagents.AgentResult`)
+  - `{:ok, state, tool_result}` - `:until_tool` / `:until_tool_success` /
+    `:yield_on_tool_success` completion; the third element is the matching
+    `%LangChain.Message.ToolResult{}` (see those options and `Sagents.AgentResult`)
   - `{:interrupt, state, interrupt_data}` - Execution paused for human approval
   - `{:error, reason}` - Execution failed
 
@@ -806,6 +965,12 @@ defmodule Sagents.Agent do
   end
 
   defp build_chain_impl(agent, messages, state, callbacks) do
+    with {:ok, %{tools: resolved_tools, selection: selection}} <- tools_for_state(agent, state) do
+      build_chain_with_tools(agent, messages, state, callbacks, resolved_tools, selection)
+    end
+  end
+
+  defp build_chain_with_tools(agent, messages, state, callbacks, resolved_tools, selection) do
     # Add system message if we have a system prompt
     messages_with_system =
       case agent.assembled_system_prompt do
@@ -826,8 +991,11 @@ defmodule Sagents.Agent do
           %{
             state: state,
             # Make parent agent's middleware and tools available to tools (e.g., SubAgent middleware)
+            # parent_tools MUST equal the list passed to LLMChain.add_tools/2.
             parent_middleware: agent.middleware,
-            parent_tools: agent.tools,
+            parent_tools: resolved_tools,
+            # Selection metadata from tools_for_state/2 (integrator-defined term).
+            tool_selection: selection,
             # Preserve the original tool_context map as an explicit key so
             # SubAgent middleware can extract it cleanly without reconstructing
             # it.
@@ -854,7 +1022,7 @@ defmodule Sagents.Agent do
     chain =
       chain_config
       |> LLMChain.new!()
-      |> LLMChain.add_tools(agent.tools)
+      |> LLMChain.add_tools(resolved_tools)
       |> LLMChain.add_messages(messages_with_system)
       |> maybe_add_callbacks(callbacks)
 
@@ -901,26 +1069,37 @@ defmodule Sagents.Agent do
     opts
   end
 
-  # `:until_tool` and `:until_tool_success` both name the target tool (string or
-  # list of strings). They are mutually exclusive: `:until_tool` stops when the
-  # tool is called (any result); `:until_tool_success` stops only on a successful
-  # (non-error) result, retrying on errors.
+  # `:until_tool`, `:until_tool_success`, and `:yield_on_tool_success` are
+  # mutually exclusive stop/yield contracts.
+  # `:until_tool` stops when the tool is called (any result);
+  # `:until_tool_success` stops only on a successful (non-error) result;
+  # `:yield_on_tool_success` yields on a successful matching result but allows
+  # normal completion when none of the targets are called.
   defp validate_until_tool(%Agent{} = agent, opts) do
     call = Keyword.get(opts, :until_tool)
     success = Keyword.get(opts, :until_tool_success)
+    yield = Keyword.get(opts, :yield_on_tool_success)
+
+    set_count =
+      [call, success, yield]
+      |> Enum.count(&(not is_nil(&1)))
 
     cond do
-      not is_nil(call) and not is_nil(success) ->
+      set_count > 1 ->
         {:error,
-         "Cannot pass both :until_tool and :until_tool_success; they are mutually exclusive. " <>
-           "Use :until_tool to stop when the tool is called, or :until_tool_success to stop " <>
-           "only when it returns a successful result."}
+         "Cannot combine :until_tool, :until_tool_success, and :yield_on_tool_success; " <>
+           "they are mutually exclusive. Use :until_tool to stop when the tool is called, " <>
+           ":until_tool_success to require a successful call, or :yield_on_tool_success to " <>
+           "yield on success while still allowing normal completion when unused."}
 
       not is_nil(call) ->
         validate_until_tool_target(agent, :until_tool, call, opts)
 
       not is_nil(success) ->
         validate_until_tool_target(agent, :until_tool_success, success, opts)
+
+      not is_nil(yield) ->
+        validate_yield_on_tool_success_target(agent, yield, opts)
 
       true ->
         {:ok, opts}
@@ -938,6 +1117,24 @@ defmodule Sagents.Agent do
       other ->
         {:error,
          "Invalid #{inspect(key)} option: expected string or list, got: #{inspect(other)}"}
+    end
+  end
+
+  defp validate_yield_on_tool_success_target(agent, value, opts) do
+    case value do
+      tool when is_binary(tool) ->
+        do_validate_tool_names(agent, :yield_on_tool_success, [tool], opts)
+
+      [_ | _] = tools ->
+        do_validate_tool_names(agent, :yield_on_tool_success, tools, opts)
+
+      [] ->
+        {:error,
+         "Invalid :yield_on_tool_success option: expected non-empty string or list of tool names"}
+
+      other ->
+        {:error,
+         "Invalid :yield_on_tool_success option: expected string or list, got: #{inspect(other)}"}
     end
   end
 
@@ -1005,9 +1202,19 @@ defmodule Sagents.Agent do
 
   # Collapse the public either-or options into the mode's internal
   # `:until_tool` + `:require_tool_success` representation (see
-  # `Sagents.Modes.AgentExecution.collapse_until_tool/2`). Mutual exclusivity is
-  # already enforced by `validate_until_tool/2`.
+  # `Sagents.Modes.AgentExecution.collapse_until_tool/2`), and thread
+  # `:yield_on_tool_success` unchanged. Mutual exclusivity is already enforced
+  # by `validate_until_tool/2`.
   defp put_until_tool_opts(mode_opts, opts) do
+    mode_opts =
+      case Keyword.get(opts, :yield_on_tool_success) do
+        nil ->
+          mode_opts
+
+        yield_targets ->
+          Keyword.put(mode_opts, :yield_on_tool_success, yield_targets)
+      end
+
     case Sagents.Modes.AgentExecution.collapse_until_tool(
            Keyword.get(opts, :until_tool),
            Keyword.get(opts, :until_tool_success)
